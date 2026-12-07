@@ -39,7 +39,7 @@ from . import updater
 from .backend import ContainerInfo, DockerBackend, DockerUnavailable
 from .compose import compose_info_from_labels, reconstruct_docker_run
 from .drafts import Draft, DraftStore
-from .launcher import LaunchError, LaunchState, plan_launch, run_plan
+from .launcher import LaunchError, LaunchState, describe_draft, plan_launch, run_plan
 from .lint import Report, peer_from_inspect, report_for_container
 from .resources import GpuSnapshot, Peer, query_gpus, summarize_engine, summarize_limits
 from .screens import (
@@ -55,6 +55,8 @@ from .screens import (
 MAIN_SCREEN_ACTIONS = {"start", "stop", "restart", "remove", "attach_logs", "save_as_draft", "drafts"}
 
 PENDING_LABEL = {"start": "starting…", "stop": "stopping…", "restart": "restarting…", "remove": "removing…"}
+# Sidebar id of the placeholder row shown while a draft launch is still creating its container.
+LAUNCH_ID = "__launching__"
 # States docker rm accepts without --force.
 REMOVABLE_STATES = {"exited", "created", "dead"}
 UPDATE_FETCH_INTERVAL = 24 * 3600  # contact the git remote at most once a day
@@ -156,6 +158,15 @@ class ContainerItem(ListItem):
         self.info = info
         self.label.update(self.render_label(info, pending))
         self.set_class(pending is not None, "-pending")
+
+
+class LaunchItem(ContainerItem):
+    """Placeholder row for a container that a draft launch hasn't created yet."""
+
+    @staticmethod
+    def render_label(info: ContainerInfo, pending: str | None = None) -> str:
+        """Label markup: the container-to-be's name, then the launch progress."""
+        return f"⏳ [b]{escape(info.name)}[/]\n   [dim]{escape(pending or 'launching…')}[/]"
 
 
 class InferenceDeckApp(App[str | None]):
@@ -338,25 +349,32 @@ class InferenceDeckApp(App[str | None]):
         before = self.highlighted_info()
         previous = self._infos
         self._infos = {i.id: i for i in infos}
+        placeholder = self._launch_placeholder(infos)
+        rows = ([placeholder] if placeholder else []) + infos
         current_ids = [item.container_id for item in lv.query(ContainerItem)]
-        new_ids = [i.id for i in infos]
+        new_ids = [i.id for i in rows]
 
         if current_ids == new_ids:
             # Same containers in the same order: update labels in place (no flicker, cursor untouched).
-            for item in lv.query(ContainerItem):
-                item.set_info(self._infos[item.container_id], self._pending.get(item.container_id))
+            for item, info in zip(lv.query(ContainerItem), rows):
+                item.set_info(info, self._row_pending(info))
         else:
             keep_id = before.id if before else None
+            if keep_id == LAUNCH_ID and placeholder is None:
+                # The launch finished: follow the cursor onto the container it created.
+                keep_id = next((i.id for i in infos if i.name == before.name), keep_id)
             old_index = lv.index
             await lv.clear()
-            await lv.extend(ContainerItem(i, self._pending.get(i.id)) for i in infos)
+            await lv.extend(
+                (LaunchItem if i.id == LAUNCH_ID else ContainerItem)(i, self._row_pending(i)) for i in rows
+            )
             # clear() reset the index to None; if it's set now, the user moved the cursor while we
             # were awaiting the remount, and that newer choice wins over our restore.
-            if infos and lv.index is None:
+            if rows and lv.index is None:
                 if keep_id in new_ids:
                     lv.index = new_ids.index(keep_id)
                 else:
-                    lv.index = min(old_index or 0, len(infos) - 1)
+                    lv.index = min(old_index or 0, len(rows) - 1)
 
         for cid in list(self._inspect_cache):
             if cid not in self._infos:
@@ -367,10 +385,53 @@ class InferenceDeckApp(App[str | None]):
 
         after = self.highlighted_info()
         if after is None:
-            if before is not None or not infos:
+            if before is not None or not rows:
                 self._show_empty()
         elif before is None or after.id != before.id or previous.get(after.id) != after:
             self.load_panels(after)
+
+    def _launch_placeholder(self, infos: list[ContainerInfo]) -> ContainerInfo | None:
+        """A row for the container a launch will create, until that container shows up in a scan."""
+        launch = self.launch
+        if launch is None:
+            return None
+        if not launch.running:
+            # A scan that started just before docker created the container can miss it: keep the row
+            # (briefly) until the named container appears, so the cursor can follow it.
+            waiting = launch.exit_code == 0 and launch.container_name is not None and \
+                time.monotonic() - (launch.finished or 0) < 30
+            if not waiting or any(i.name == launch.container_name for i in infos):
+                return None
+        name = launch.container_name or launch.draft_name
+        return ContainerInfo(id=LAUNCH_ID, name=name, image=launch.image or "", state="launching")
+
+    def _row_pending(self, info: ContainerInfo) -> str | None:
+        """Pending text for a row: the launch progress for the placeholder, else the action in flight."""
+        if info.id == LAUNCH_ID and self.launch is not None:
+            if not self.launch.running:
+                return "container created · appearing shortly"
+            return f"{self.launch.progress()} · {self.launch.elapsed()}"
+        return self._pending.get(info.id)
+
+    def _launch_details(self) -> Table:
+        """Details tab for the placeholder row: what is being launched and its latest output."""
+        launch = self.launch
+        t = Table.grid(padding=(0, 2))
+        t.add_column(style="bold cyan", no_wrap=True)
+        t.add_column()
+        if launch is None:
+            return t
+        t.add_row("Container", launch.container_name or "(name chosen by docker)")
+        t.add_row("Image", launch.image or "?")
+        t.add_row("Draft", launch.draft_name)
+        t.add_row("State", f"⏳ {launch.progress()}")
+        t.add_row("Elapsed", launch.elapsed())
+        t.add_row("", Text("The container appears here once docker has pulled the image and created it.",
+                           style="dim"))
+        tail = list(launch.lines)[-12:]
+        if tail:
+            t.add_row("Output", Text("\n".join(tail)))
+        return t
 
     def _show_empty(self) -> None:
         """Show placeholders when there are no containers or Docker is down."""
@@ -423,6 +484,13 @@ class InferenceDeckApp(App[str | None]):
 
     def load_panels(self, info: ContainerInfo) -> None:
         """Show basic details now and load the rest of the tabs in the background."""
+        if info.id == LAUNCH_ID:
+            self.query_one("#details", Static).update(self._launch_details())
+            msg = "This container is still being launched."
+            self.query_one("#resources", Static).update(msg)
+            self.query_one("#compose-meta", Static).update(msg)
+            self.query_one("#compose-text", TextArea).load_text("")
+            return
         self.query_one("#details", Static).update(self._details_table(info, None))
         self._load_panels_worker(info)
 
@@ -574,6 +642,9 @@ class InferenceDeckApp(App[str | None]):
         if info is None:
             self.notify("No container selected.", severity="warning")
             return None
+        if info.id == LAUNCH_ID:
+            self.notify(f"{info.name} is still launching; it can be managed once it exists.", severity="warning")
+            return None
         if info.id in self._pending:
             self.notify(f"{info.name} is already {self._pending[info.id]}", severity="warning")
             return None
@@ -716,6 +787,9 @@ class InferenceDeckApp(App[str | None]):
                 pass
 
     def attach_logs(self, container_id: str) -> None:
+        if container_id == LAUNCH_ID:  # nothing to tail yet; the Details tab shows the launch output
+            self.query_one(TabbedContent).active = "tab-details"
+            return
         """Switch the Logs tab to a container and start tailing it."""
         self._close_log_stream()
         self._log_container_id = container_id
@@ -770,7 +844,7 @@ class InferenceDeckApp(App[str | None]):
     def action_save_as_draft(self) -> None:
         """Key binding: save the highlighted container as a draft."""
         info = self.highlighted_info()
-        if info is None:
+        if info is None or info.id == LAUNCH_ID:
             self.notify("No container selected.", severity="warning")
             return
         self._prepare_draft(info)
@@ -834,9 +908,11 @@ class InferenceDeckApp(App[str | None]):
         if self.launch is not None and self.launch.running:
             self.notify(f"A launch of '{self.launch.draft_name}' is still running.", severity="warning")
             return False
-        self.launch = LaunchState(draft.id, draft.name)
+        container_name, image = describe_draft(draft)
+        self.launch = LaunchState(draft.id, draft.name, container_name=container_name, image=image)
         self._run_launch(draft, self.launch)
         self._show_launch_status()
+        self.refresh_containers()  # show the placeholder row right away
         return True
 
     def abort_launch(self) -> bool:
@@ -860,6 +936,8 @@ class InferenceDeckApp(App[str | None]):
 
         def emit(line: str, header: bool = False) -> None:
             (state.header.append if header else state.lines.append)(line)
+            if not header:
+                state.observe(line)
             self._from_thread(self._launch_line, line)
 
         try:
@@ -901,6 +979,11 @@ class InferenceDeckApp(App[str | None]):
                 screen.show_launch_status(self.launch.status())
         try:
             self._set_status(self._status_base)
+            for item in self.list_view.query(LaunchItem):
+                item.set_info(item.info, self._row_pending(item.info))
+            highlighted = self.highlighted_info()
+            if highlighted is not None and highlighted.id == LAUNCH_ID:
+                self.query_one("#details", Static).update(self._launch_details())
         except NoMatches:
             pass
 

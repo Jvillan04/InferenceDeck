@@ -65,13 +65,14 @@ import time  # noqa: E402
 import pytest  # noqa: E402
 
 from inferencedeck import launcher  # noqa: E402
+from inferencedeck.resources import RunSpec  # noqa: E402
 
 
 @pytest.fixture
 def fake_docker(monkeypatch):
     """Let plain shell scripts stand in for `docker run` drafts."""
     monkeypatch.setattr(launcher.shutil, "which", lambda name: f"/usr/bin/{name}")
-    monkeypatch.setattr(launcher, "parse_docker_run", lambda text: object())
+    monkeypatch.setattr(launcher, "parse_docker_run", lambda text: RunSpec(name="qwen4", image="lmsysorg/sglang:qwen4"))
 
 
 def slow_launch(marker, seconds=1.5, lines=3000):
@@ -141,3 +142,49 @@ async def test_quit_during_launch_asks_first(store, fake_docker, tmp_path):
         await pilot.pause(0.3)
     time.sleep(2)
     assert not marker.exists()
+
+
+def rendered_text(renderable) -> str:
+    """Plain text of a Rich renderable, e.g. the Details table."""
+    from rich.console import Console
+
+    console = Console(width=120, record=True)
+    console.print(renderable)
+    return console.export_text()
+
+
+def pull_then_create(marker, seconds=2.0):
+    """docker-pull-like progress for three layers (two done), a pause, then the container 'exists'."""
+    return ("echo \"Unable to find image 'lmsysorg/sglang:qwen4' locally\"; "
+            "for l in aaaaaaaaaaa1 aaaaaaaaaaa2 aaaaaaaaaaa3; do echo \"$l: Pulling fs layer\"; done; "
+            "echo 'aaaaaaaaaaa1: Pull complete'; echo 'aaaaaaaaaaa2: Already exists'; "
+            f"sleep {seconds}; touch {marker}\n")
+
+
+async def test_launching_container_shows_as_placeholder_row(store, fake_docker, tmp_path):
+    from .conftest import make_attrs
+    from inferencedeck.app import LAUNCH_ID, ContainerItem
+
+    marker = tmp_path / "created"
+    store.create("Qwen4-35B", "run", pull_then_create(marker))
+    backend = FakeBackend([make_attrs("vllm-old", "vllm/vllm-openai", state="exited")])
+    app = make_app(backend, store)
+    rows = lambda: [(i.container_id, i.info.name, str(i.label.render())) for i in app.list_view.query(ContainerItem)]  # noqa: E731
+    async with app.run_test() as pilot:
+        await open_drafts_and_launch(app, pilot)
+        await pilot.press("escape")
+        assert await wait_for(pilot, lambda: rows() and rows()[0][0] == LAUNCH_ID)
+        assert await wait_for(pilot, lambda: "pulling image · 2/3 layers" in rows()[0][2])
+        assert rows()[0][1] == "qwen4"  # the --name from the draft
+        app.list_view.index = 0
+        await pilot.pause(0.3)
+        assert "pulling image" in rendered_text(app.query_one("#details").content)
+        await pilot.press("t", "x", "e")  # nothing to stop/remove/save yet
+        await pilot.pause(0.2)
+        assert type(app.screen).__name__ == "Screen" and backend.calls == []
+
+        assert await wait_for(pilot, lambda: marker.exists(), timeout=10)
+        backend.add(make_attrs("qwen4", "lmsysorg/sglang:qwen4"))  # docker created the container
+        assert await wait_for(pilot, lambda: not app.launch.running and LAUNCH_ID not in [r[0] for r in rows()]
+                              and not app._scan_running)
+        assert app.highlighted_info().name == "qwen4"  # cursor moved from the placeholder to the container

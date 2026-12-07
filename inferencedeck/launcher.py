@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -13,7 +14,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .drafts import Draft
-from .resources import parse_docker_run, split_command
+from .compose import load_compose_services
+from .resources import parse_docker_run, spec_from_compose_service, split_command
 
 
 class LaunchError(RuntimeError):
@@ -132,6 +134,27 @@ def format_elapsed(seconds: float) -> str:
     return f"{seconds // 3600}h {seconds % 3600 // 60:02d}m"
 
 
+# "a1b2c3d4e5f6: Pull complete" lines that docker prints while pulling an image without a TTY.
+_LAYER_RE = re.compile(r"^([0-9a-f]{12}): (.+?)\s*$")
+_CONTAINER_ID_RE = re.compile(r"^[0-9a-f]{64}$")
+_LAYER_DONE = {"Pull complete", "Already exists"}
+
+
+def describe_draft(draft: Draft) -> tuple[str | None, str | None]:
+    """Container name and image a draft will create, if they can be read from it."""
+    try:
+        if draft.kind == "run":
+            spec = parse_docker_run(draft.body)
+            return (spec.name, spec.image) if spec else (None, None)
+        for name, svc in load_compose_services(draft.body).items():
+            spec = spec_from_compose_service(name, svc)
+            if spec.image or spec.name:
+                return spec.name, spec.image
+    except ValueError:
+        pass
+    return None, None
+
+
 @dataclass
 class LaunchState:
     """A draft launch in progress (or just finished), owned by the app so it outlives the drafts screen."""
@@ -144,6 +167,31 @@ class LaunchState:
     proc: Any = None
     exit_code: int | None = None
     finished: float | None = None
+    container_name: str | None = None
+    image: str | None = None
+    phase: str = "starting"
+    layers: dict[str, str] = field(default_factory=dict)  # layer id -> latest docker pull status
+
+    def observe(self, line: str) -> None:
+        """Track the launch's phase and image-pull progress from a line of docker output."""
+        text = line.strip()
+        layer = _LAYER_RE.match(text)
+        if layer and not _CONTAINER_ID_RE.match(text):
+            self.layers[layer.group(1)] = layer.group(2)
+            self.phase = "pulling image"
+        elif text.startswith("Unable to find image") or text.startswith("Pulling from"):
+            self.phase = "pulling image"
+        elif text.startswith("Status: Downloaded newer image") or text.startswith("Status: Image is up to date"):
+            self.phase = "creating container"
+        elif _CONTAINER_ID_RE.match(text) or re.search(r"Container \S+\s+(Created|Starting|Started)", text):
+            self.phase = "container created"
+
+    def progress(self) -> str:
+        """Phase plus layer progress, e.g. 'pulling image · 12/31 layers'."""
+        if self.phase == "pulling image" and self.layers:
+            done = sum(1 for status in self.layers.values() if status in _LAYER_DONE)
+            return f"pulling image · {done}/{len(self.layers)} layers"
+        return self.phase
 
     def replay(self) -> list[str]:
         """Header plus the latest output, for a drafts screen opened mid-launch."""
@@ -165,7 +213,7 @@ class LaunchState:
     def status(self) -> str:
         """One-line status for the drafts screen and the main status line."""
         if self.running:
-            return f"⏳ launching {self.draft_name}… {self.elapsed()} (pulling the image can take a while)"
+            return f"⏳ launching {self.draft_name}… {self.progress()} · {self.elapsed()}"
         if self.exit_code == 0:
             return f"✔ launched {self.draft_name} in {self.elapsed()}"
         return f"✖ launch of {self.draft_name} failed (exit {self.exit_code}) after {self.elapsed()}"
