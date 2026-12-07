@@ -333,7 +333,8 @@ class DraftsScreen(Screen):
         Binding("ctrl+r", "history", "History"),
         Binding("ctrl+g", "working_dir", "Work dir"),
         Binding("f8", "abort_launch", "Abort launch", show=False),
-        Binding("delete", "delete", "Delete", show=False),
+        # In the editor these keys edit text: the TextArea consumes them before screen bindings.
+        Binding("delete,x", "delete", "Delete draft"),
     ]
 
     def __init__(self, store: DraftStore, select_id: int | None = None) -> None:
@@ -358,7 +359,7 @@ class DraftsScreen(Screen):
             with Vertical(id="drafts-sidebar"):
                 yield Label("📝 Drafts", classes="sidebar-title")
                 yield ListView(id="draft-list")
-                yield Static("Ctrl+N new · Del delete", classes="hint")
+                yield Static("Del/x delete · Tab: list ⇄ editor", classes="hint")
             with Vertical(id="drafts-main"):
                 yield Label("No draft selected — Ctrl+N to create one", id="draft-title")
                 yield TextArea.code_editor("", id="editor", soft_wrap=True, tab_behavior="indent")
@@ -524,6 +525,7 @@ class DraftsScreen(Screen):
     def action_delete(self) -> None:
         """Delete the current draft after confirmation."""
         if self._current_id is None:
+            self.notify("No draft selected.", severity="warning")
             return
         draft = self._drafts[self._current_id]
 

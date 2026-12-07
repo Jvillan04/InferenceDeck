@@ -254,6 +254,8 @@ class InferenceDeckApp(App[str | None]):
         yield SystemCommand("Drafts", "Open the drafts editor", self.action_drafts)
         yield SystemCommand("Check for updates", "Pull the latest InferenceDeck", self.action_check_updates)
         yield SystemCommand("Refresh containers", "Rescan Docker now", self.action_refresh_containers)
+        if isinstance(screen, DraftsScreen):
+            yield SystemCommand("Delete draft", "Delete the selected draft (asks first)", screen.action_delete)
 
     # -- helpers used by other screens ---------------------------------------------
 
