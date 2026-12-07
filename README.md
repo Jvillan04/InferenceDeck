@@ -137,6 +137,13 @@ The editor re-lints as you type with the same checks as the Resources tab, and a
 written: run drafts go through `/bin/sh -c` (`\` continuations and `${VAR}` expansion work), and compose
 drafts run `docker compose -f <draft> --project-directory <working dir> up -d`.
 
+A launch keeps running if you leave the drafts screen. If the image isn't on the machine yet, `docker run`
+first pulls it, which for vLLM/SGLang images can take several minutes; **the container only exists, and
+only shows up in the list, once the pull finishes**. While it runs, the status line under the launch log
+and under the main screen's container list shows **⏳ launching … (elapsed)**. You get a notification
+when it ends, and reopening drafts shows its output so far. Quitting during a launch asks first, because
+it stops the pull.
+
 When a container is saved as a draft, secret-looking env vars (`*TOKEN*`, `*KEY*`, `*SECRET*`,
 `*PASSWORD*`) are written as `"${NAME}"` references. Secrets stay out of the database and are filled in
 from your shell's environment at launch.

@@ -29,7 +29,6 @@ from textual.widgets import (
 
 from . import updater
 from .drafts import Draft, DraftStore, Revision
-from .launcher import LaunchError, plan_launch, run_plan
 from .lint import Report, count_by_severity, lint_draft
 from .templates import TEMPLATES
 
@@ -346,7 +345,6 @@ class DraftsScreen(Screen):
         self._current_id: int | None = None
         self._loading = False
         self._lint_timer: Timer | None = None
-        self._launch_proc: Any = None
 
     @property
     def deck(self) -> "InferenceDeckApp":
@@ -365,6 +363,7 @@ class DraftsScreen(Screen):
                 yield TextArea.code_editor("", id="editor", soft_wrap=True, tab_behavior="indent")
                 with VerticalScroll(id="lint-panel"):
                     yield Static("", id="lint")
+                yield Static("", id="launch-status")
                 yield Log(id="launch-log", max_lines=2000)
         yield Footer()
 
@@ -373,6 +372,10 @@ class DraftsScreen(Screen):
         self.query_one("#editor", TextArea).disabled = True
         await self.reload_list(select_id=self._select_id)
         self.query_one("#draft-list", ListView).focus()
+        launch = self.deck.launch
+        if launch is not None:  # replay a launch started earlier (possibly still running)
+            self.query_one("#launch-log", Log).write_lines(launch.replay())
+            self.show_launch_status(launch.status())
 
     # -- list ----------------------------------------------------------------------
 
@@ -595,44 +598,22 @@ class DraftsScreen(Screen):
             lambda ok: ok and self._launch(draft),
         )
 
-    @work(thread=True, exclusive=True, group="launch")
     def _launch(self, draft: Draft) -> None:
-        """Background thread: run the draft, stream output to the log and record the launch."""
-        log = self.query_one("#launch-log", Log)
-        write = lambda line: self.app.call_from_thread(log.write_line, line)  # noqa: E731
-        self.app.call_from_thread(log.clear)
-        try:
-            plan = plan_launch(draft)
-        except LaunchError as exc:
-            write(f"✖ {exc}")
-            self.app.call_from_thread(self.notify, str(exc), severity="error")
-            return
-        for w in plan.warnings:
-            write(f"⚠ {w}")
-        write(f"▶ {plan.display}" + (f"  (cwd {plan.cwd})" if plan.cwd else ""))
-        launch_id = self.store.start_launch(draft.id)
-        output: list[str] = []
+        """Hand the launch to the app, so it keeps running if you leave this screen."""
+        if self.deck.start_launch(draft):
+            self.query_one("#launch-log", Log).clear()
 
-        def on_line(line: str) -> None:
-            output.append(line)
-            write(line)
+    def show_launch_line(self, line: str) -> None:
+        """Append a line of the running launch's output."""
+        self.query_one("#launch-log", Log).write_line(line)
 
-        code = run_plan(plan, on_line, on_start=lambda proc: setattr(self, "_launch_proc", proc))
-        self._launch_proc = None
-        self.store.finish_launch(launch_id, code, "\n".join(output))
-        if code == 0:
-            write("✔ launched")
-            self.app.call_from_thread(self.notify, f"Launched '{draft.name}'.")
-        else:
-            write(f"✖ exited with code {code}")
-            self.app.call_from_thread(self.notify, f"Launch of '{draft.name}' failed ({code}).", severity="error")
-        self.app.call_from_thread(self.deck.refresh_containers)
+    def show_launch_status(self, text: str) -> None:
+        """Show the launch's status (running with elapsed time, or how it ended)."""
+        self.query_one("#launch-status", Static).update(escape(text))
 
     def action_abort_launch(self) -> None:
         """Terminate a running launch."""
-        proc = self._launch_proc
-        if proc is not None and proc.poll() is None:
-            proc.terminate()
+        if self.deck.abort_launch():
             self.notify("Launch aborted (the container may still have been created).", severity="warning")
 
     def action_back(self) -> None:
