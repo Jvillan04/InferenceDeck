@@ -218,6 +218,10 @@ class DockerBackend:
         container.restart(timeout=timeout)
         return self._fresh(container)
 
+    def remove(self, container_id: str) -> None:
+        """Delete a stopped container (`docker rm`); its image and volumes are kept."""
+        self.client.containers.get(container_id).remove()
+
     # -- logs ----------------------------------------------------------------------
 
     def open_log_stream(self, container_id: str, tail: int = 200) -> Iterator[bytes]:

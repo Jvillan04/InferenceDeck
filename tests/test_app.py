@@ -131,10 +131,57 @@ async def test_container_keys_do_nothing_on_drafts_screen(store):
         await pilot.press("d")
         assert await wait_for(pilot, lambda: isinstance(app.screen, DraftsScreen))
         app.screen.query_one("#draft-list").focus()
-        await pilot.press("t", "y", "s", "r", "y")
+        await pilot.press("t", "y", "s", "r", "y", "x", "y")
         await pilot.pause(0.3)
         assert isinstance(app.screen, DraftsScreen)  # no confirm dialog opened
         assert backend.calls == []
         footer_actions = {b.binding.action for b in app.screen.active_bindings.values() if b.binding.show}
         assert not {"start", "stop", "restart", "attach_logs", "save_as_draft"} & footer_actions
+
+
+async def test_remove_stopped_container(store):
+    gone = make_attrs("old-vllm", "vllm/vllm-openai", state="exited")
+    keep = make_attrs("vllm-b", "vllm/vllm-openai")
+    backend = FakeBackend([gone, keep])
+    backend.gate = threading.Event()
+    app = make_app(backend, store)
+    async with app.run_test() as pilot:
+        await wait_for(pilot, lambda: len(labels(app)) == 2)
+        app.list_view.index = 0  # old-vllm
+        await pilot.press("x")
+        assert isinstance(app.screen, ConfirmScreen)
+        await pilot.press("y")
+        assert await wait_for(pilot, lambda: "removing" in labels(app)["old-vllm"])
+        backend.gate.set()
+        assert await wait_for(pilot, lambda: list(labels(app)) == ["vllm-b"] and not app._scan_running)
+        assert backend.calls == [("remove", gone["Id"])]
+        assert app.highlighted_info().name == "vllm-b"
+
+
+async def test_remove_refuses_running_container(store):
+    backend = FakeBackend([make_attrs("vllm-a", "vllm/vllm-openai")])
+    app = make_app(backend, store)
+    async with app.run_test() as pilot:
+        await wait_for(pilot, lambda: labels(app))
+        await pilot.press("x")
+        await pilot.pause(0.3)
+        assert not isinstance(app.screen, ConfirmScreen)
+        assert backend.calls == []
+
+
+async def test_remove_cancelled_or_failed_keeps_container(store):
+    from docker.errors import APIError
+
+    backend = FakeBackend([make_attrs("old-vllm", "vllm/vllm-openai", state="exited")])
+    backend.remove_error = APIError("conflict: container is in use")
+    app = make_app(backend, store)
+    async with app.run_test() as pilot:
+        await wait_for(pilot, lambda: labels(app))
+        await pilot.press("delete", "n")  # Delete is an alias for x; cancelled
+        await pilot.pause(0.3)
+        assert backend.calls == []
+        await pilot.press("x", "y")
+        assert await wait_for(pilot, lambda: backend.calls == [("remove", app.highlighted_info().id)])
+        await pilot.pause(0.3)
+        assert labels(app)["old-vllm"].startswith("🔴")  # row restored, not stuck on "removing"
 

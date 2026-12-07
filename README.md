@@ -76,6 +76,7 @@ ID) when containers come and go.
 | `s` | Start (unpauses a paused container) |
 | `t` | Stop (asks first) |
 | `r` | Restart (asks first) |
+| `x` / `Delete` | Remove a stopped container (`docker rm`, asks first; image and volumes are kept) |
 | `Enter` / `l` | Tail logs of the highlighted container |
 | `e` | Save the container's compose file or reconstructed `docker run` as a draft |
 | `d` | Open drafts |
