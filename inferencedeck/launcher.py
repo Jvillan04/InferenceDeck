@@ -6,9 +6,11 @@ import os
 import shutil
 import subprocess
 import tempfile
-from dataclasses import dataclass
+import time
+from collections import deque
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from .drafts import Draft
 from .resources import parse_docker_run, split_command
@@ -118,3 +120,53 @@ def run_plan(
         return proc.wait()
     finally:
         plan.cleanup()
+
+
+def format_elapsed(seconds: float) -> str:
+    """Short elapsed time: '45s', '3m 07s', '1h 02m'."""
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m {seconds % 60:02d}s"
+    return f"{seconds // 3600}h {seconds % 3600 // 60:02d}m"
+
+
+@dataclass
+class LaunchState:
+    """A draft launch in progress (or just finished), owned by the app so it outlives the drafts screen."""
+
+    draft_id: int
+    draft_name: str
+    started: float = field(default_factory=time.monotonic)
+    header: list[str] = field(default_factory=list)  # the command and warnings, always kept
+    lines: deque = field(default_factory=lambda: deque(maxlen=1500))  # latest output (fits the 2000-line log)
+    proc: Any = None
+    exit_code: int | None = None
+    finished: float | None = None
+
+    def replay(self) -> list[str]:
+        """Header plus the latest output, for a drafts screen opened mid-launch."""
+        return [*self.header, *self.lines]
+
+    @property
+    def running(self) -> bool:
+        return self.exit_code is None
+
+    def elapsed(self) -> str:
+        return format_elapsed((self.finished or time.monotonic()) - self.started)
+
+    def short_status(self) -> str:
+        """Compact status for the main screen's sidebar."""
+        if self.running:
+            return f"⏳ launching {self.draft_name}… {self.elapsed()}"
+        return f"✔ launched {self.draft_name}" if self.exit_code == 0 else f"✖ launch of {self.draft_name} failed"
+
+    def status(self) -> str:
+        """One-line status for the drafts screen and the main status line."""
+        if self.running:
+            return f"⏳ launching {self.draft_name}… {self.elapsed()} (pulling the image can take a while)"
+        if self.exit_code == 0:
+            return f"✔ launched {self.draft_name} in {self.elapsed()}"
+        return f"✖ launch of {self.draft_name} failed (exit {self.exit_code}) after {self.elapsed()}"
+

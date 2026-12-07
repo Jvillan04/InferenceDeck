@@ -38,7 +38,8 @@ from textual.worker import get_current_worker
 from . import updater
 from .backend import ContainerInfo, DockerBackend, DockerUnavailable
 from .compose import compose_info_from_labels, reconstruct_docker_run
-from .drafts import DraftStore
+from .drafts import Draft, DraftStore
+from .launcher import LaunchError, LaunchState, plan_launch, run_plan
 from .lint import Report, peer_from_inspect, report_for_container
 from .resources import GpuSnapshot, Peer, query_gpus, summarize_engine, summarize_limits
 from .screens import (
@@ -74,6 +75,7 @@ Screen { background: $surface; }
 #editor { height: 2fr; }
 #lint-panel { height: 1fr; max-height: 14; border: round $primary-darken-2; }
 #launch-log { height: 8; }
+#launch-status { height: auto; color: $text-muted; padding: 0 1; }
 ContainerItem.-pending Label { color: $warning; }
 /* Rule under each sidebar row so neighbouring containers/drafts don't run together. */
 ContainerItem, DraftItem { border-bottom: heavy $primary 40%; }
@@ -205,6 +207,8 @@ class InferenceDeckApp(App[str | None]):
         self.peers: list[Peer] = []
 
         self._notified_behind = 0  # commit count we last showed an update notice for
+        self.launch: LaunchState | None = None  # current/last draft launch; outlives the drafts screen
+        self._status_base = ""
         self._log_lock = threading.Lock()
         self._log_stream: Any = None
         self._log_container_id: str | None = None
@@ -237,13 +241,15 @@ class InferenceDeckApp(App[str | None]):
         self.refresh_host()
         self.set_interval(self.poll_interval, self.refresh_containers)
         self.set_interval(self.gpu_interval, self.refresh_host)
+        self.set_interval(1.0, self._show_launch_status)
         if self.check_updates_on_start:
             self.quiet_update_check()
             self.set_interval(UPDATE_RECHECK_SECONDS, self.quiet_update_check)
 
     def on_unmount(self) -> None:
-        """Stop the log stream on exit."""
+        """Stop the log stream, and any launch still running, on exit."""
         self._close_log_stream()
+        self.abort_launch()
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         """Container keys only work on the main screen, not under the drafts screen or a dialog."""
@@ -287,7 +293,11 @@ class InferenceDeckApp(App[str | None]):
         return None
 
     def _set_status(self, text: str) -> None:
-        """Set the status line under the sidebar."""
+        """Set the status line under the sidebar (a running launch is shown under it)."""
+        self._status_base = text
+        launch = self.launch
+        if launch is not None and (launch.running or time.monotonic() - (launch.finished or 0) < 60):
+            text = f"{text}\n{escape(launch.short_status())}"
         self.query_one("#sidebar-status", Static).update(text)
 
     # -- discovery -----------------------------------------------------------------
@@ -816,6 +826,113 @@ class InferenceDeckApp(App[str | None]):
             )
 
         self.call_from_thread(ask)
+
+    # -- draft launches ------------------------------------------------------------
+
+    def start_launch(self, draft: Draft) -> bool:
+        """Launch a draft in the background, owned by the app; False if a launch is already running."""
+        if self.launch is not None and self.launch.running:
+            self.notify(f"A launch of '{self.launch.draft_name}' is still running.", severity="warning")
+            return False
+        self.launch = LaunchState(draft.id, draft.name)
+        self._run_launch(draft, self.launch)
+        self._show_launch_status()
+        return True
+
+    def abort_launch(self) -> bool:
+        """Terminate a running launch's process; True if there was one."""
+        proc = self.launch.proc if self.launch is not None else None
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            return True
+        return False
+
+    def _from_thread(self, callback: Callable[..., Any], *args: Any) -> None:
+        """call_from_thread that never raises, so a launch keeps draining output while the app exits."""
+        try:
+            self.call_from_thread(callback, *args)
+        except Exception:
+            pass
+
+    @work(thread=True, group="launch")
+    def _run_launch(self, draft: Draft, state: LaunchState) -> None:
+        """Background thread: run the draft, keep its output, record the result and notify."""
+
+        def emit(line: str, header: bool = False) -> None:
+            (state.header.append if header else state.lines.append)(line)
+            self._from_thread(self._launch_line, line)
+
+        try:
+            plan = plan_launch(draft)
+        except LaunchError as exc:
+            emit(f"✖ {exc}")
+            state.exit_code, state.finished = -1, time.monotonic()
+            self._from_thread(self._launch_finished, state)
+            return
+        for warning in plan.warnings:
+            emit(f"⚠ {warning}", header=True)
+        emit(f"▶ {plan.display}" + (f"  (cwd {plan.cwd})" if plan.cwd else ""), header=True)
+        launch_id = self.store.start_launch(draft.id)
+        output: list[str] = []
+
+        def on_line(line: str) -> None:
+            output.append(line)
+            emit(line)
+
+        code = run_plan(plan, on_line, on_start=lambda proc: setattr(state, "proc", proc))
+        state.proc = None
+        state.exit_code, state.finished = code, time.monotonic()
+        self.store.finish_launch(launch_id, code, "\n".join(output))
+        emit("✔ launched" if code == 0 else f"✖ exited with code {code}")
+        self._from_thread(self._launch_finished, state)
+
+    def _launch_line(self, line: str) -> None:
+        """Forward a launch output line to any open drafts screen."""
+        for screen in self.screen_stack:
+            if isinstance(screen, DraftsScreen):
+                screen.show_launch_line(line)
+
+    def _show_launch_status(self) -> None:
+        """Refresh the launch status on the drafts screen and under the sidebar (every second)."""
+        if self.launch is None:
+            return
+        for screen in self.screen_stack:
+            if isinstance(screen, DraftsScreen):
+                screen.show_launch_status(self.launch.status())
+        try:
+            self._set_status(self._status_base)
+        except NoMatches:
+            pass
+
+    def _launch_finished(self, state: LaunchState) -> None:
+        """Tell the user how the launch ended, whichever screen they're on, and rescan."""
+        if state.exit_code == 0:
+            self.notify(f"Launched '{state.draft_name}' ({state.elapsed()}). It will appear in the list shortly.")
+        else:
+            self.notify(f"Launch of '{state.draft_name}' failed (exit {state.exit_code}). See the drafts screen log.",
+                        severity="error", timeout=10)
+        self._show_launch_status()
+        self.refresh_containers()
+
+    async def action_quit(self) -> None:
+        """Quit, asking first if a launch is still running (quitting would stop it)."""
+        if self.launch is None or not self.launch.running:
+            self.exit()
+            return
+
+        def answered(ok: bool | None) -> None:
+            if ok:
+                self.abort_launch()
+                self.exit()
+
+        self.push_screen(
+            ConfirmScreen(
+                f"A launch of [b]{escape(self.launch.draft_name)}[/] is still running ({self.launch.elapsed()}).\n"
+                "Quitting stops it: an image pull is interrupted and the container won't be created.\n\nQuit anyway?",
+                confirm_label="Quit",
+            ),
+            answered,
+        )
 
     # -- updates -------------------------------------------------------------------
 
