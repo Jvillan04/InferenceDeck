@@ -51,9 +51,11 @@ from .screens import (
 )
 
 # App-level key actions that act on the highlighted container, so they make no sense on other screens.
-MAIN_SCREEN_ACTIONS = {"start", "stop", "restart", "attach_logs", "save_as_draft", "drafts"}
+MAIN_SCREEN_ACTIONS = {"start", "stop", "restart", "remove", "attach_logs", "save_as_draft", "drafts"}
 
-PENDING_LABEL = {"start": "starting…", "stop": "stopping…", "restart": "restarting…"}
+PENDING_LABEL = {"start": "starting…", "stop": "stopping…", "restart": "restarting…", "remove": "removing…"}
+# States docker rm accepts without --force.
+REMOVABLE_STATES = {"exited", "created", "dead"}
 UPDATE_FETCH_INTERVAL = 24 * 3600  # contact the git remote at most once a day
 UPDATE_RECHECK_SECONDS = 6 * 3600  # while running, re-check this often (fetching only if a day has passed)
 
@@ -165,6 +167,7 @@ class InferenceDeckApp(App[str | None]):
         Binding("s", "start", "Start"),
         Binding("t", "stop", "Stop"),
         Binding("r", "restart", "Restart"),
+        Binding("x,delete", "remove", "Remove"),
         Binding("l", "attach_logs", "Logs"),
         Binding("d", "drafts", "Drafts"),
         Binding("e", "save_as_draft", "Save as draft"),
@@ -596,6 +599,51 @@ class InferenceDeckApp(App[str | None]):
             ConfirmScreen(f"Restart [b]{escape(info.name)}[/]?\nIn-flight requests will fail and weights reload.", confirm_label="Restart"),
             lambda ok: ok and self._run_action(info, "restart"),
         )
+
+    def action_remove(self) -> None:
+        """Key binding: delete the highlighted stopped container (docker rm) after confirmation."""
+        info = self._target()
+        if info is None:
+            return
+        if info.state not in REMOVABLE_STATES:
+            self.notify(f"{info.name} is {info.state}: stop it first (t), then remove it.", severity="warning")
+            return
+        lines = [
+            f"Remove container [b]{escape(info.name)}[/]?",
+            "This deletes the container (docker rm). Its image, volumes and model files are kept.",
+        ]
+        if info.compose_project:
+            lines.append(f"It belongs to compose project [b]{escape(info.compose_project)}[/]: "
+                         "`docker compose up` would recreate it.")
+        lines.append("To keep its settings, press [b]e[/] first to save it as a draft.")
+        self.push_screen(
+            ConfirmScreen("\n".join(lines), confirm_label="Remove"),
+            lambda ok: ok and self._start_remove(info),
+        )
+
+    def _start_remove(self, info: ContainerInfo) -> None:
+        """Mark the container as being removed and remove it in the background."""
+        self._pending[info.id] = PENDING_LABEL["remove"]
+        self._refresh_item(info.id)
+        self.run_worker(self._do_remove(info), group=f"action-{info.id}")
+
+    @ignore_if_unmounted
+    async def _do_remove(self, info: ContainerInfo) -> None:
+        """Run docker rm off the UI thread, then drop the row and rescan."""
+        try:
+            await asyncio.to_thread(self.backend.remove, info.id)
+        except (DockerException, DockerUnavailable) as exc:
+            self._pending.pop(info.id, None)
+            self._refresh_item(info.id)
+            self.notify(f"Remove {info.name} failed: {exc}", severity="error", timeout=8)
+            return
+        self._pending.pop(info.id, None)
+        self._inspect_cache.pop(info.id, None)
+        if self._log_container_id == info.id:
+            self._close_log_stream()
+            self._log_container_id = None
+        self.notify(f"🗑 Removed {info.name}.")
+        self.refresh_containers()
 
     def _run_action(self, info: ContainerInfo, verb: str) -> None:
         """Mark the container as pending and run the action in the background."""

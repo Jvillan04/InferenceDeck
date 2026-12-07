@@ -58,6 +58,7 @@ class FakeBackend:
     def __init__(self, containers: list[dict[str, Any]]) -> None:
         self.containers = {c["Id"]: c for c in containers}
         self.calls: list[tuple[str, str]] = []
+        self.remove_error: Exception | None = None  # set to make remove() fail
         self.gate: threading.Event | None = None  # when set, lifecycle calls block until released
         self.streams: list[FakeStream] = []
 
@@ -95,6 +96,14 @@ class FakeBackend:
 
     def restart(self, cid: str, timeout: int = 30) -> ContainerInfo:
         return self._set_state("restart", cid, "running")
+
+    def remove(self, cid: str) -> None:
+        self.calls.append(("remove", cid))
+        if self.gate is not None:
+            self.gate.wait(5)
+        if self.remove_error is not None:
+            raise self.remove_error
+        del self.containers[cid]
 
     def open_log_stream(self, cid: str, tail: int = 200) -> FakeStream:
         name = self.containers[cid]["Name"].lstrip("/")
