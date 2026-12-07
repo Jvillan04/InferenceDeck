@@ -138,9 +138,12 @@ written: run drafts go through `/bin/sh -c` (`\` continuations and `${VAR}` expa
 drafts run `docker compose -f <draft> --project-directory <working dir> up -d`.
 
 A launch keeps running if you leave the drafts screen. If the image isn't on the machine yet, `docker run`
-first pulls it, which for vLLM/SGLang images can take several minutes; **the container only exists, and
-only shows up in the list, once the pull finishes**. While it runs, the status line under the launch log
-and under the main screen's container list shows **⏳ launching … (elapsed)**. You get a notification
+first pulls it, which for vLLM/SGLang images can take several minutes; the container only exists once the
+pull finishes. Until then the main screen shows a **⏳ placeholder row** at the top of the container list,
+named after the draft's `--name`, with the progress (**pulling image · 12/31 layers · 1m 05s**, then
+*creating container*). Selecting it shows the launch's latest output. When docker creates the container,
+the real row takes its place and the cursor follows. The status lines under the launch log and the
+container list show the same progress. You get a notification
 when it ends, and reopening drafts shows its output so far. Quitting during a launch asks first, because
 it stops the pull.
 
