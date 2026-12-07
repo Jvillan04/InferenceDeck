@@ -128,7 +128,7 @@ and each launch is logged with its exit code and output.
 | `ctrl+r` | Revision history: diff against the editor (`d` toggles full text), `Enter` restores |
 | `ctrl+t` | Duplicate (handy for trying variants) |
 | `ctrl+g` | Set the working directory (compose project dir / cwd for relative paths) |
-| `Delete` | Delete the draft (when the list has focus) |
+| `Delete` / `x` | Delete the selected draft and its history (asks first; when the list has focus). Also *Delete draft* in the command palette (`ctrl+p`) |
 | `F8` | Abort a running launch |
 | `Esc` | Back (asks if there are unsaved edits) |
 
